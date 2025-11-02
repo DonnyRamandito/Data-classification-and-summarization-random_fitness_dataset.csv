@@ -1,0 +1,143 @@
+!pip install --quiet replicate pandas matplotlib seaborn scikit-learn joblib
+
+import os
+import json
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+import seaborn as sns
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.model_selection import train_test_split
+from sklearn.metrics import mean_squared_error, r2_score
+import joblib
+
+DATA_PATH = '/mnt/data/random_fitness_dataset.csv'
+REPLICATE_API_TOKEN = os.environ.get('REPLICATE_API_TOKEN', None)
+REPLICATE_MODEL = 'ibm-granite/granite-3.1-8b-instruct'
+
+print('Loading', DATA_PATH)
+df = pd.read_csv(DATA_PATH)
+print('Shape:', df.shape)
+print(df.columns.tolist())
+
+Quick cleanup / type conversions
+if 'timestamp' in df.columns:
+    try:
+        df['timestamp'] = pd.to_datetime(df['timestamp'])
+    except Exception:
+        pass
+
+Basic EDA
+print('\n--- HEAD ---')
+print(df.head())
+print('\n--- dtypes ---')
+print(df.dtypes)
+
+print('\n--- missing values ---')
+print(df.isna().sum())
+
+num = df.select_dtypes(include=[np.number])
+print('\n--- numeric describe ---')
+print(num.describe().T)
+
+# Korelasi Heatmap
+plt.figure(figsize=(9,7))
+sns.heatmap(num.corr(), annot=True, fmt='.2f', cmap='viridis')
+plt.title('Correlation matrix (numeric)')
+plt.tight_layout()
+plt.savefig('/content/correlation_matrix.png')
+print('Saved /content/correlation_matrix.png')
+
+# Histograms
+for c in num.columns:
+    plt.figure(figsize=(6,3))
+    plt.hist(num[c].dropna(), bins=30)
+    plt.title(f'Histogram: {c}')
+    plt.tight_layout()
+    plt.savefig(f'/content/hist_{c}.png')
+
+# %% [simple_model]
+# Build a simple model to predict calories (if column exists)
+TARGET = None
+for t in ['calories','calories_burned','caloriesBurned']:
+    if t in df.columns:
+        TARGET = t
+        break
+
+if TARGET is None:
+    print('No calorie column found. Skipping predictive model.')
+else:
+    features = [c for c in num.columns if c!=TARGET and c!='record_id']
+    X = df[features].fillna(df[features].median())
+    y = df[TARGET]
+    X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42)
+    rf = RandomForestRegressor(n_estimators=200, random_state=42)
+    rf.fit(X_train, y_train)
+    preds = rf.predict(X_test)
+    mse = mean_squared_error(y_test, preds)
+    r2 = r2_score(y_test, preds)
+    print(f'RandomForest on {len(features)} features -> MSE: {mse:.2f}, R2: {r2:.3f}')
+    joblib.dump(rf, '/content/rf_calories_model.joblib')
+    print('Saved model to /content/rf_calories_model.joblib')
+
+summary = {}
+summary['rows'] = int(df.shape[0])
+summary['columns'] = df.shape[1]
+summary['numeric_columns'] = num.columns.tolist()
+summary['numeric_summary'] = num.describe().loc[['mean','50%','std']].T.round(2).to_dict()
+
+corr = num.corr().abs()
+corr_unstack = corr.unstack().sort_values(ascending=False).drop_duplicates()
+top_corrs = corr_unstack[corr_unstack < 1].head(6)
+summary['top_correlations'] = [(a,b,round(v,2)) for (a,b),v in top_corrs.items()]
+
+prompt_text = (
+    f"I have a fitness dataset with {summary['rows']} rows and {summary['columns']} columns. "
+    f"Numeric columns are: {', '.join(summary['numeric_columns'])}. "
+    f"Key numeric summaries (mean, median, std): {json.dumps(summary['numeric_summary'])}. "
+    f"Top correlations: {summary['top_correlations']}.\n\n"
+    "Please: (1) give a short high-level summary of interesting patterns, (2) suggest 5 concrete, actionable insights or recommendations for a fitness app/product team based on this data, and (3) propose 3 follow-up analyses or models to run, and why. Keep the output concise and numbered."
+)
+print('\nPrompt to send to Granite (preview):')
+print(prompt_text[:1000])
+
+# Ngesave prompt ke file
+with open('/content/granite_prompt.txt','w') as f:
+    f.write(prompt_text)
+print('Saved prompt to /content/granite_prompt.txt')
+
+if REPLICATE_API_TOKEN is None:
+    print('\nREPLICATE_API_TOKEN not set. To run Granite, set it via:')
+    print("%env REPLICATE_API_TOKEN=your_token_here")
+    print('Then re-run this cell to call the model.')
+else:
+    import replicate
+    client = replicate.Client(api_token=REPLICATE_API_TOKEN)
+    print('Calling Replicate model:', REPLICATE_MODEL)
+    try:
+        model = client.models.get(REPLICATE_MODEL)
+        # Many Granite models expect a prompt named 'prompt' or 'input'; model.predict works for most instruct models
+        output = model.predict(prompt=prompt_text)
+        # model.predict for some models returns a string, others return lists; handle both
+        if isinstance(output, (list,tuple)):
+            output_text = '\n'.join([str(x) for x in output])
+        else:
+            output_text = str(output)
+        print('\n--- Granite Response (truncated) ---\n')
+        print(output_text[:4000])
+        with open('/content/granite_response.txt','w') as f:
+            f.write(output_text)
+        print('\nSaved reply to /content/granite_response.txt')
+    except Exception as e:
+        print('Error calling model:', e)
+        print('Check your token, model id, and replicate client installation.')
+
+print('\nAll done. Files created in /content:')
+print('- correlation_matrix.png')
+for c in num.columns:
+    print(f'- hist_{c}.png')
+print('- granite_prompt.txt')
+print('- granite_response.txt (if replicate call succeeded)')
+print('- rf_calories_model.joblib (if model trained)')
+
+# End of notebook
